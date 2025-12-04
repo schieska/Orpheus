@@ -1,0 +1,111 @@
+version: '3.8'
+
+services:
+  icecast:
+    build:
+      context: ./icecast
+      dockerfile: Dockerfile
+    container_name: orpheus-icecast
+    ports:
+      - "${ICECAST_PORT}:8000"
+    volumes:
+      - icecast_logs:/var/log/icecast2
+    environment:
+      - ICECAST_SOURCE_PASSWORD=${ICECAST_SOURCE_PASSWORD}
+      - ICECAST_ADMIN_PASSWORD=${ICECAST_ADMIN_PASSWORD}
+    networks:
+      - orpheus-network
+    restart: unless-stopped
+
+  recognizer:
+    build:
+      context: ./recognizer
+      dockerfile: Dockerfile
+    container_name: orpheus-recognizer
+    depends_on:
+      - icecast
+      - database
+    environment:
+      - SERVER_HOST=${SERVER_HOST}
+      - ICECAST_PORT=${ICECAST_PORT}
+      - ICECAST_MOUNT=${ICECAST_MOUNT}
+      - ICECAST_ADMIN_PASSWORD=${ICECAST_ADMIN_PASSWORD}
+      - ACR_KEY=${ACR_KEY}
+      - ACR_SECRET=${ACR_SECRET}
+      - ACR_ENDPOINT=${ACR_ENDPOINT}
+      - ACR_TIMEOUT=${ACR_TIMEOUT}
+      - SPOTIFY_CLIENT_ID=${SPOTIFY_CLIENT_ID}
+      - SPOTIFY_CLIENT_SECRET=${SPOTIFY_CLIENT_SECRET}
+      - SPOTIFY_REFRESH_TOKEN=${SPOTIFY_REFRESH_TOKEN}
+      - DATABASE_URL=postgresql://orpheus:orpheus@database:5432/orpheus
+      - FINGERPRINT_SAMPLE_SECONDS=${FINGERPRINT_SAMPLE_SECONDS}
+    volumes:
+      - recognizer_data:/app/data
+    networks:
+      - orpheus-network
+    restart: unless-stopped
+
+  spotify-fingerprinter:
+    build:
+      context: ./spotify-fingerprinter
+      dockerfile: Dockerfile
+    container_name: orpheus-spotify-fingerprinter
+    depends_on:
+      - database
+    environment:
+      - SPOTIFY_CLIENT_ID=${SPOTIFY_CLIENT_ID}
+      - SPOTIFY_CLIENT_SECRET=${SPOTIFY_CLIENT_SECRET}
+      - SPOTIFY_REFRESH_TOKEN=${SPOTIFY_REFRESH_TOKEN}
+      - DATABASE_URL=postgresql://orpheus:orpheus@database:5432/orpheus
+    volumes:
+      - spotify_fingerprinter_data:/app/data
+    networks:
+      - orpheus-network
+    restart: unless-stopped
+
+  database:
+    image: postgres:15-alpine
+    container_name: orpheus-database
+    environment:
+      - POSTGRES_DB=orpheus
+      - POSTGRES_USER=orpheus
+      - POSTGRES_PASSWORD=orpheus
+    volumes:
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - database_data:/var/lib/postgresql/data
+    networks:
+      - orpheus-network
+    restart: unless-stopped
+
+  rpi-client:
+    build:
+      context: ./rpi-client
+      dockerfile: Dockerfile
+    container_name: orpheus-rpi-client
+    platform: linux/arm/v7
+    depends_on:
+      - icecast
+    environment:
+      - SERVER_HOST=${SERVER_HOST}
+      - ICECAST_PORT=${ICECAST_PORT}
+      - ICECAST_MOUNT=${ICECAST_MOUNT}
+      - ICECAST_SOURCE_PASSWORD=${ICECAST_SOURCE_PASSWORD}
+      - AUDIO_DEVICE=${AUDIO_DEVICE}
+      - AUDIO_SAMPLE_RATE=${AUDIO_SAMPLE_RATE}
+      - AUDIO_CHANNELS=${AUDIO_CHANNELS}
+    devices:
+      - /dev/snd:/dev/snd
+    privileged: true
+    networks:
+      - orpheus-network
+    restart: unless-stopped
+
+volumes:
+  database_data:
+  recognizer_data:
+  spotify_fingerprinter_data:
+  icecast_logs:
+
+networks:
+  orpheus-network:
+    driver: bridge

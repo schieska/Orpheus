@@ -1,0 +1,15 @@
+.env
+*.db
+*.db-journal
+*.log
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+data/
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
