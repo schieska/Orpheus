@@ -19,6 +19,7 @@ from db import Database
 from fp_matcher import FingerprintMatcher
 from acr_client import ACRCloudClient
 from metadata_updater import MetadataUpdater
+from activity_detector import ActivityDetector, ActivityState
 
 # Load environment variables
 load_dotenv()
@@ -42,6 +43,16 @@ class RecognizerService:
         self.icecast_mount = os.getenv('ICECAST_MOUNT', '/lp.ogg')
         self.icecast_admin_password = os.getenv('ICECAST_ADMIN_PASSWORD', 'adminpass')
         self.sample_seconds = int(os.getenv('FINGERPRINT_SAMPLE_SECONDS', '12'))
+        
+        # Activity detection configuration
+        self.activity_threshold = float(os.getenv('ACTIVITY_THRESHOLD', '0.05'))
+        self.activity_loud_windows = int(os.getenv('ACTIVITY_LOUD_WINDOWS', '3'))
+        self.activity_quiet_windows = int(os.getenv('ACTIVITY_QUIET_WINDOWS', '5'))
+        self.activity_window_ms = int(os.getenv('ACTIVITY_WINDOW_MS', '250'))
+        
+        # Recognition throttling configuration
+        self.recognition_cooldown = int(os.getenv('RECOGNITION_COOLDOWN_SECONDS', '30'))
+        self.min_confidence = float(os.getenv('MIN_RECOGNITION_CONFIDENCE', '0.0'))
         
         # Initialize components
         database_url = os.getenv('DATABASE_URL', 'sqlite:///data/fp.db')
@@ -93,10 +104,29 @@ class RecognizerService:
         self.stream_url = f"http://{self.server_host}:{self.icecast_port}{self.icecast_mount}"
         self.current_track = None
         self.last_recognition_time = 0
+        self.last_recognized_track_key = None
+        
+        # Initialize activity detector
+        self.activity_detector = ActivityDetector(
+            stream_url=self.stream_url,
+            threshold=self.activity_threshold,
+            loud_windows=self.activity_loud_windows,
+            quiet_windows=self.activity_quiet_windows,
+            window_ms=self.activity_window_ms
+        )
+        
+        # Audio buffer for recognition (accumulates audio while PLAYING)
+        self.recognition_buffer = []
+        self.buffer_sample_rate = 44100
+        self.buffer_channels = 2
+        self.buffer_samples_needed = self.sample_seconds * self.buffer_sample_rate * self.buffer_channels
     
-    def fetch_audio_chunk(self) -> Optional[bytes]:
+    def fetch_audio_chunk(self, duration_seconds: Optional[int] = None) -> Optional[bytes]:
         """
         Fetch audio chunk from Icecast stream
+        
+        Args:
+            duration_seconds: Duration to fetch (defaults to self.sample_seconds)
         
         Returns:
             Raw PCM audio bytes or None if failed
@@ -105,21 +135,24 @@ class RecognizerService:
             # Use ffmpeg to fetch and convert audio
             import subprocess
             
+            duration = duration_seconds or self.sample_seconds
+            
             # Fetch audio using ffmpeg
             cmd = [
                 'ffmpeg',
                 '-i', self.stream_url,
-                '-t', str(self.sample_seconds),
+                '-t', str(duration),
                 '-f', 's16le',  # 16-bit PCM little-endian
-                '-ar', '44100',
-                '-ac', '2',
+                '-ar', str(self.buffer_sample_rate),
+                '-ac', str(self.buffer_channels),
+                '-loglevel', 'error',  # Suppress ffmpeg output
                 '-'  # Output to stdout
             ]
             
             result = subprocess.run(
                 cmd,
                 capture_output=True,
-                timeout=self.sample_seconds + 5,
+                timeout=duration + 5,
                 check=False
             )
             
@@ -135,6 +168,72 @@ class RecognizerService:
         except Exception as e:
             logger.error(f"Error fetching audio: {e}")
             return None
+    
+    def _accumulate_audio_buffer(self) -> bool:
+        """
+        Accumulate audio into recognition buffer while in PLAYING state
+        
+        Returns:
+            True if buffer is full and ready for recognition, False otherwise
+        """
+        if not self.activity_detector.is_playing():
+            return False
+        
+        # Fetch a small chunk (e.g., 1 second) to add to buffer
+        chunk = self.fetch_audio_chunk(duration_seconds=1)
+        if chunk:
+            self.recognition_buffer.append(chunk)
+            
+            # Calculate total samples accumulated
+            total_bytes = sum(len(b) for b in self.recognition_buffer)
+            total_samples = total_bytes // 2  # 16-bit = 2 bytes per sample
+            
+            # Check if we have enough audio
+            if total_samples >= self.buffer_samples_needed:
+                return True
+        
+        return False
+    
+    def _get_buffered_audio(self) -> Optional[bytes]:
+        """
+        Get accumulated audio from buffer and clear it
+        
+        Returns:
+            Concatenated audio bytes or None if buffer is empty
+        """
+        if not self.recognition_buffer:
+            return None
+        
+        # Concatenate all chunks
+        audio_data = b''.join(self.recognition_buffer)
+        
+        # Trim to exact size needed (in case we have more)
+        max_bytes = self.buffer_samples_needed * 2  # 2 bytes per sample
+        audio_data = audio_data[:max_bytes]
+        
+        # Clear buffer
+        self.recognition_buffer.clear()
+        
+        return audio_data
+    
+    def _should_trigger_recognition(self) -> bool:
+        """
+        Check if recognition should be triggered based on throttling rules
+        
+        Returns:
+            True if recognition should be triggered
+        """
+        # Must be in PLAYING state
+        if not self.activity_detector.is_playing():
+            return False
+        
+        # Check cooldown period
+        current_time = time.time()
+        if current_time - self.last_recognition_time < self.recognition_cooldown:
+            logger.debug(f"Recognition cooldown active: {self.recognition_cooldown - (current_time - self.last_recognition_time):.1f}s remaining")
+            return False
+        
+        return True
     
     def find_spotify_album(self, isrc: str, artist: str, title: str) -> Optional[str]:
         """
@@ -174,26 +273,29 @@ class RecognizerService:
             logger.error(f"Error searching Spotify: {e}")
             return None
     
-    def recognize_track(self) -> Optional[dict]:
+    def recognize_track(self, audio_data: Optional[bytes] = None) -> Optional[dict]:
         """
         Recognize currently playing track
+        
+        Args:
+            audio_data: Pre-fetched audio data (if None, will fetch new chunk)
         
         Returns:
             Dictionary with track info or None
         """
-        logger.info("Fetching audio chunk for recognition...")
+        # Fetch audio chunk if not provided
+        if audio_data is None:
+            logger.info("Fetching audio chunk for recognition...")
+            audio_data = self.fetch_audio_chunk()
+            if not audio_data:
+                logger.warning("Failed to fetch audio chunk")
+                return None
         
-        # Fetch audio chunk
-        audio_data = self.fetch_audio_chunk()
-        if not audio_data:
-            logger.warning("Failed to fetch audio chunk")
-            return None
-        
-        logger.info(f"Fetched {len(audio_data)} bytes of audio")
+        logger.info(f"Processing {len(audio_data)} bytes of audio for recognition")
         
         # Generate fingerprint
         logger.info("Generating fingerprint...")
-        fingerprint = self.fp_matcher.generate_fingerprint(audio_data, sample_rate=44100)
+        fingerprint = self.fp_matcher.generate_fingerprint(audio_data, sample_rate=self.buffer_sample_rate)
         
         if not fingerprint:
             logger.warning("Failed to generate fingerprint")
@@ -221,7 +323,7 @@ class RecognizerService:
             return None
         
         logger.info("No local match, trying ACRCloud...")
-        acr_result = self.acr_client.identify_audio(audio_data, sample_rate=44100)
+        acr_result = self.acr_client.identify_audio(audio_data, sample_rate=self.buffer_sample_rate)
         
         if not acr_result:
             logger.warning("ACRCloud recognition failed")
@@ -263,9 +365,14 @@ class RecognizerService:
         }
     
     def run(self):
-        """Main recognition loop"""
-        logger.info("Starting recognizer service...")
+        """Main recognition loop with activity detection and throttling"""
+        logger.info("Starting recognizer service with activity detection...")
         logger.info(f"Stream URL: {self.stream_url}")
+        logger.info(f"Activity detection: threshold={self.activity_threshold}, "
+                   f"loud_windows={self.activity_loud_windows}, "
+                   f"quiet_windows={self.activity_quiet_windows}")
+        logger.info(f"Recognition throttling: cooldown={self.recognition_cooldown}s, "
+                   f"min_confidence={self.min_confidence}")
         
         # Test Icecast connection
         if not self.metadata_updater.test_connection():
@@ -274,39 +381,81 @@ class RecognizerService:
         
         logger.info("Connected to Icecast server")
         
+        # Activity detection update interval (slightly faster than window_ms to ensure responsiveness)
+        activity_update_interval = self.activity_window_ms / 1000.0
+        
         # Main loop
         while True:
             try:
-                # Recognize track
-                result = self.recognize_track()
+                # Update activity detection
+                current_state = self.activity_detector.update()
                 
-                if result:
-                    # Check if this is a new track
-                    track_key = f"{result['artist']} - {result['title']}"
+                # Handle state transitions
+                if current_state == ActivityState.IDLE:
+                    # Reset recognition buffer when going idle
+                    if self.recognition_buffer:
+                        logger.debug("State changed to IDLE, clearing recognition buffer")
+                        self.recognition_buffer.clear()
                     
-                    if track_key != self.current_track:
-                        self.current_track = track_key
-                        
-                        # Update Icecast metadata
-                        self.metadata_updater.update_metadata(
-                            result['artist'],
-                            result['title']
-                        )
-                        
-                        logger.info(f"Now playing: {track_key} (source: {result.get('source', 'unknown')})")
-                    else:
-                        logger.debug("Same track still playing")
+                    # Wait before next activity check
+                    time.sleep(activity_update_interval)
+                    continue
                 
-                # Wait before next recognition attempt
-                # Recognize every 30 seconds
-                time.sleep(30)
+                # We're in PLAYING state - accumulate audio buffer
+                buffer_ready = self._accumulate_audio_buffer()
+                
+                if buffer_ready:
+                    # Check if we should trigger recognition
+                    if self._should_trigger_recognition():
+                        # Get buffered audio
+                        audio_data = self._get_buffered_audio()
+                        
+                        if audio_data:
+                            logger.info("Buffer full, triggering recognition...")
+                            
+                            # Recognize track
+                            result = self.recognize_track(audio_data=audio_data)
+                            
+                            if result:
+                                # Check confidence threshold if available
+                                confidence = result.get('confidence', 1.0)
+                                if confidence < self.min_confidence:
+                                    logger.debug(f"Recognition confidence {confidence} below threshold {self.min_confidence}")
+                                    time.sleep(activity_update_interval)
+                                    continue
+                                
+                                # Check if this is a new track
+                                track_key = f"{result['artist']} - {result['title']}"
+                                
+                                if track_key != self.last_recognized_track_key:
+                                    self.last_recognized_track_key = track_key
+                                    self.last_recognition_time = time.time()
+                                    
+                                    # Update Icecast metadata (includes Home Assistant format)
+                                    self.metadata_updater.update_ha_metadata(
+                                        result['artist'],
+                                        result['title']
+                                    )
+                                    
+                                    logger.info(f"Now playing: {track_key} (source: {result.get('source', 'unknown')})")
+                                else:
+                                    logger.debug(f"Same track still playing: {track_key}")
+                                    # Still update timestamp to prevent rapid re-recognition
+                                    self.last_recognition_time = time.time()
+                            else:
+                                logger.debug("Recognition failed, will retry after cooldown")
+                                # Update timestamp to prevent rapid retries
+                                self.last_recognition_time = time.time()
+                
+                # Wait before next activity check
+                time.sleep(activity_update_interval)
                 
             except KeyboardInterrupt:
                 logger.info("Shutting down...")
                 break
             except Exception as e:
                 logger.error(f"Error in recognition loop: {e}", exc_info=True)
-                time.sleep(10)  # Wait before retrying
+                time.sleep(1)  # Brief wait before retrying
 
 
 def main():
